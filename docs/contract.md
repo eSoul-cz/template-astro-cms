@@ -1,54 +1,89 @@
-# Backend <-> frontend contract (v1)
+# Backend <-> frontend contract (v2)
 
 The single source of truth for the data between the `backend` (Laravel + Filament, template `laravel-cms`) and the `frontend` (Astro,
 template `astro-cms-frontend`), the two submodules of this repository. A change is ONE pull request in EACH repository, linked to
 each other: the backend (exporter + golden test), the frontend (Zod schema, golden copy, fixture) and this file.
 
 Conventions: JSON keys are **camelCase**, dates are ISO 8601, texts are plain text (never HTML). The version is the
-handshake: the frontend accepts only `schemaVersion: 1` and fails the build otherwise. A field added later is **optional** in the
-frontend schema (an older backend does not send it); a field that changes meaning or is removed is `schemaVersion: 2`.
+handshake: the frontend accepts only `schemaVersion: 2` and fails the build otherwise. A field added later is **optional** in the
+frontend schema (an older backend does not send it); a field that changes meaning or is removed is a new version. Version 2 (ADR-0011 and
+ADR-0012 of esoul-infrastructure) made the export one **site** with its **languages**: `site`, `locales[]` with the settings of each, and
+pages per language with `translationKey`, `inMenu` and `fallback`.
 
 ## 1. Content export: `GET /cms-api/v1/export`
 
-- Authorization: `Authorization: Bearer <CMS_EXPORT_TOKEN>`. Read only by the frontend build (Jenkins, local development).
-  An unset token disables the endpoint (404), a wrong token answers 401. With `CMS_API_ALLOWED_IPS` set, other
-  addresses get 403.
-- Contains only published pages, ordered by `sort`, then `id`.
+- Authorization: `Authorization: Bearer <token>`, where the token is the export token of one site (`CMS_SITE_<KEY>_EXPORT_TOKEN` of the
+  backend, `CMS_API_TOKEN` of the frontend): **the token chooses the site**. An unknown token answers 401, a site without its token
+  cannot be exported (404). The frontend checks `site.key` against its `SITE_KEY` when that is set.
+- Read by the build of the site: the publisher, over FastCGI (section 7), or a local build.
+- Contains the site's published pages in every language of the site, grouped by language in the site's order of languages, each
+  language ordered by `sort`, then `id`; plus one fallback entry per page that has no translation (below).
 - When the content breaks the contract the endpoint answers `422 {"message", "problems": [...]}` instead of a payload the
   build would reject. The same `problems` stop the Publish button.
 
 ```jsonc
 {
-  "schemaVersion": 1,
+  "schemaVersion": 2,
   "generatedAt": "2026-11-18T08:00:00+00:00",
-  "contentHash": "sha256:…",              // hash of the payload without generatedAt and contentHash
-  "settings": {
-    "siteName": "Example Site",            // string, required
-    "description": "…",                    // string | null, default meta description
-    "contactEmail": "hello@example.com",   // string | null, a valid e-mail
-    "footerText": "…",                     // string | null
-    "ogImage": Image | null                // default Open Graph image
-  },
+  "contentHash": "sha256:…",              // hash of the payload without generatedAt
+  "site": { "key": "example", "name": "Example Site", "url": "https://example.com" },   // key: [a-z0-9-]; url: the canonical origin in the CMS
+  "locales": [                             // at least one; exactly one is the default; the order of the site
+    {
+      "code": "en",                        // ^[a-z]{2}(-[a-z]{2})?$
+      "default": true,
+      "settings": {                        // fields left empty in another language are already the default language's
+        "siteName": "Example Site",        // string, required
+        "description": "…",                // string | null, default meta description
+        "contactEmail": "hello@example.com", // string | null, a valid e-mail
+        "footerText": "…",                 // string | null
+        "ogImage": Image | null            // default Open Graph image
+      }
+    },
+    { "code": "cs", "default": false, "settings": { … } }
+  ],
   "pages": [
     {
-      "id": 1,
-      "slug": "home",                      // ^[a-z0-9]+(-[a-z0-9]+)*$, unique; a path segment of the URL
-      "isHome": true,                      // exactly one page; rendered at `/`, the others at `/<slug>/`
+      "id": 1,                             // unique within a language (a fallback entry has the id of its original)
+      "locale": "en",                      // one of locales[].code
+      "translationKey": "…",               // shared by every translation of one page; unique within a language
+      "slug": "home",                      // ^[a-z0-9]+(-[a-z0-9]+)*$, unique within a language; a path segment of the URL
+      "isHome": true,                      // exactly one per language; rendered at the language's root
+      "inMenu": true,                      // the header of the language lists the pages with inMenu
       "sort": 10,
       "title": "Welcome",                  // string, required
       "description": "…",                  // string | null, meta description
       "blocks": [ Block ],
       "updatedAt": "2026-11-10T09:00:00+00:00",  // optional: when the page itself was last saved (ISO 8601 with offset)
       "noindex": false,                    // optional: true = noindex, left out of the sitemap, llms.txt and Markdown versions
-      "ogImage": Image | null              // optional: Open Graph image of this page (the site image is used when null or absent)
+      "ogImage": Image | null,             // optional: Open Graph image of this page (the language's image is used when null or absent)
+      "fallback": null                     // null for a real page; see "Languages and fallback"
     }
   ]
 }
 ```
 
-`updatedAt`, `noindex` and `ogImage` of a page are the **optional fields of v1**: the backend sends all three. The frontend uses `updatedAt`
+`updatedAt`, `noindex` and `ogImage` of a page stay optional as in v1: the backend sends all three. The frontend uses `updatedAt`
 as the `lastmod` of the sitemap (never the build time, so a rebuild does not touch the dates of unchanged pages), `noindex` for the robots
 meta tag, the sitemap, `llms.txt` and the Markdown versions, and `ogImage ?? settings.ogImage` as the Open Graph image.
+
+### Languages and fallback
+
+- **URLs.** The default language lives at the root (`/`, `/<slug>/`, Markdown `/index.md`, `/<slug>.md`), every other language under its
+  code (`/<code>/`, `/<code>/<slug>/`, `/<code>/index.md`, `/<code>/<slug>.md`). A slug of the default language must not be a language
+  code, and no slug is `404`: each language has its error page, `/404.html` and `/<code>/404.html`.
+- **Translations** of a page share `translationKey`. The frontend links them as `hreflang` alternates (absolute URLs, `x-default` = the
+  default language's version) and in the sitemap, and its language switcher goes to the same page in every language.
+- **Fallback.** A published default-language page with no published translation in language `L` (and not marked "Not offered in other
+  languages") is sent once more as an entry of `L`: the original's id, `translationKey`, slug, title, blocks, menu flag and order, with
+  `"locale": "L"` and `"fallback": { "contentLocale": "<default>", "originalPath": "/" | "/<slug>/" }`; it is `L`'s home when `L` has no home
+  of its own. The frontend renders it at `/<L>/<slug>/` in `L`'s interface, with `lang="<default>"` on the content, a notice from `L`'s
+  texts above it and a canonical link to `originalPath`. It has no Markdown version, no `hreflang` and is left out of the sitemap and
+  `llms.txt`.
+- **Interface texts** are the frontend's (`src/i18n/<code>.ts`, listed in `src/i18n/locales.ts`); a build whose export has a language
+  without them fails and names it.
+- **Invariants**, checked by the exporter and the Zod schema: exactly one default language, unique codes, every page's language in
+  `locales`, exactly one home per language, slugs, ids and translation keys unique per language, a fallback only in another language than
+  the default and only from the default.
 
 ### Blocks
 
@@ -57,6 +92,9 @@ meta tag, the sitemap, `llms.txt` and the Markdown versions, and `ogImage ?? set
 { "type": "text", "body": "…" }            // plain text, a blank line separates paragraphs
 { "type": "image", "image": Image, "alt": "…", "caption": "…" | null }   // alt is required
 ```
+
+Every block may carry an optional `"lang": "<code>"`: a block inlined from a shared block that fell back to the default language. The
+frontend puts it on the block's element.
 
 New block types are added to the exporter, to `blockSchema` in `frontend/src/lib/cms/schema.ts`, to
 `frontend/src/components/Blocks.astro`, to the Markdown renderer `frontend/src/lib/cms/markdown.ts` and here, together.
@@ -83,19 +121,29 @@ New block types are added to the exporter, to `blockSchema` in `frontend/src/lib
 
 ## 2. Publish callback: `POST /cms-api/v1/publishes/{id}/status`
 
-Jenkins reports the result of a build started by the Publish button.
+The site's build reports the result of a publish: its publisher (section 7), or with `CMS_BUILD_TRIGGER=jenkins` its Jenkins job.
 
-- Authorization: `Authorization: Bearer <CMS_JENKINS_CALLBACK_TOKEN>` (404 when unset, 401 when wrong).
-- Body: `{ "result": "SUCCESS" | "UNSTABLE" | "FAILURE" | "ABORTED" | …, "buildUrl": "https://…", "contentHash": "sha256:…", "message": "…" }`.
-  Only `result` is required. `SUCCESS` and `UNSTABLE` count as deployed (`UNSTABLE` adds a note), everything else as failed.
+- Authorization: `Authorization: Bearer <CMS_SITE_<KEY>_CALLBACK_TOKEN>` of the publish's site (`CMS_CALLBACK_TOKEN` of the publisher);
+  404 when no site has one, 401 when it matches no site or more than one, 404 for a publish of another site.
+- Body: `{ "result": "SUCCESS" | "UNSTABLE" | "FAILURE" | "ABORTED" | …, "contentHash": "sha256:…", "message": "…" }`, plus
+  `"release": "r…"` from the publisher or `"buildUrl": "https://…"` from Jenkins. Only `result` is required. `SUCCESS` and `UNSTABLE`
+  count as deployed (`UNSTABLE` adds a note), everything else as failed.
 - Answer: `200 {"status": "success" | "failed"}`.
 - A result that arrives after the publish was ended by the timeout or by an admin is recorded with a note; it does not reopen the publish.
+- The publisher's start build goes to `POST /cms-api/v1/publishes` with the same token and body plus `"trigger": "start"`
+  (`201 {"publishId": …}`, section 7).
 
-## 3. Trigger: backend -> Jenkins
+## 3. Trigger: backend -> build
 
-`POST {CMS_JENKINS_JOB_URL}/buildWithParameters` with basic auth (`CMS_JENKINS_USER` + API token) and the form
-parameter `CMS_PUBLISH_ID=<id>`. Jenkins answers `201` with the queue item in `Location`. As a fallback for a missing
-callback the backend polls `<queue item>/api/json`, then `<build>/api/json`.
+- **`CMS_BUILD_TRIGGER=publisher`** (default): `POST {CMS_PUBLISHER_URL}/publishes` (`http://publisher-{site}:8787` on the project
+  network) with `Authorization: Bearer <CMS_SITE_<KEY>_PUBLISHER_TOKEN>` and `{"publishId": <id>, "trigger": "manual" | "auto"}`;
+  `202` means queued, anything else fails the publish. A publish may start while another one runs (the publisher coalesces them).
+  **Refresh status** reads `GET /publishes/{id}`; `404` marks the publish failed. With `DEPLOY_SCHEME=auto` the backend sends every
+  accepted change itself, a few seconds after the last one (`trigger: "auto"`). Details in section 7.
+- **`CMS_BUILD_TRIGGER=jenkins`**: `POST {CMS_SITE_<KEY>_JENKINS_JOB_URL}/buildWithParameters` with basic auth (`CMS_JENKINS_USER` + API
+  token) and the form parameter `CMS_PUBLISH_ID=<id>`. Jenkins answers `201` with the queue item in `Location`. As a fallback for a
+  missing callback the backend polls `<queue item>/api/json`, then `<build>/api/json`. One publish of a site at a time; not with
+  `DEPLOY_SCHEME=auto`.
 
 ## 4. Golden export, golden copy and fixture
 
@@ -121,7 +169,7 @@ cd ../frontend && pnpm contract:sync        # copies the golden file and pixel.p
 ## 5. Routes
 
 Pages: `/` for the home page, `/<slug>/` for the others (`build.format: 'directory'`); Markdown versions at `/index.md` and `/<slug>.md`
-(`noindex` pages have none). The backend is on a **subdomain** (default, `admin.<domain>`) or under `/admin` of the site's domain
+(`noindex` pages have none). Every language besides the default one has the same under `/<code>/` (section 1, "Languages and fallback"). The backend is on a **subdomain** (default, `admin.<domain>`) or under `/admin` of the site's domain
 (exception, README "Where the backend lives"). The static site and `/_cms/` media come from the web server; `/admin`, `/cms-api`,
 `/forms`, `/livewire-<hash>` and `/up` from the backend.
 
@@ -131,8 +179,8 @@ The static site has no server, so the forms of the site post to the backend (des
 
 - A plain `<form method="post" action="{backend origin}/forms/contact">` from the site (cross-origin is fine: a form post is a navigation, no CORS
   needed; the backend lists the site in `CMS_FORMS_ALLOWED_ORIGINS` and checks `Origin`). No CSRF token, session or cookie.
-- Fields: `name`, `email`, `message`, the hidden honeypot field `website` (must stay empty), `recaptcha_token` (reCAPTCHA v3, action `contact`) and
-  optionally `return_to` (absolute URL on an allowed origin).
+- Fields: `name`, `email`, `message`, the hidden honeypot field `website` (must stay empty), `recaptcha_token` (reCAPTCHA v3, action `contact`),
+  `locale` (the language of the page, so that the answer is in it) and optionally `return_to` (absolute URL on an allowed origin).
 - A plain post is answered with `303` to `return_to` (default `/` of the posting site) with `?form=<code>#form-result`; with `Accept: application/json` the answer is
   `{"status": "sent"|"error", "code": "…", "message": "…"}`. Codes: `sent`, `invalid`, `origin_forbidden`, `rate_limited`, `captcha_missing`,
   `captcha_failed`, `captcha_unavailable`, `unavailable`, `failed`.
@@ -140,3 +188,41 @@ The static site has no server, so the forms of the site post to the backend (des
   alternative next to the form render without JavaScript, the form itself needs it.
 - The form's URL is a build argument of the frontend (`PUBLIC_FORM_ENDPOINT`, never read at runtime); the template ships no form component:
   the first project that needs one adds it.
+
+## 7. Publisher API: backend <-> publisher
+
+The publisher of the frontend (`frontend/publisher/`, ADR-0010 of esoul-infrastructure) builds and installs the site when the backend
+publishes. Both talk only over the project network `prj-<project>`: the backend is `cms` (FastCGI, port 9000), each site's publisher is
+`publisher-<site key>` (HTTP, port 8787). Nothing here is reachable from the internet.
+
+**Backend -> publisher** (`CMS_PUBLISHER_URL`, default `http://publisher-{site}:8787`), `Authorization: Bearer <PUBLISHER_TOKEN>` on every
+route except `/healthz`; a wrong or missing token answers `401`.
+
+| Route | Body | Answer |
+| --- | --- | --- |
+| `POST /publishes` | `{"publishId": 42, "trigger": "manual" \| "auto", "pageIds": [1, 7]}`; `publishId` (an integer from 1 to 2147483647) is required, `trigger` and `pageIds` are optional and only logged | `202 {"publishId": 42, "state": "queued"}` once the publish is in the publisher's state file; posting a publish that is queued or running again changes nothing and answers its state; `409 {"message"}` for a finished publish (a new attempt is a new publish, so a late result of the earlier build can never overwrite it); `422 {"message"}` for an invalid body; `503 {"message"}` when the state cannot be saved |
+| `GET /publishes/{id}` | | `200 {"publishId": 42, "state": "queued" \| "running" \| "success" \| "failed", "release": "r20261207204500-abc1234" \| null, "message": "…" \| null}`; `404` when the publisher does not know the publish (the backend marks it failed) |
+| `GET /healthz` | | `200 {"status": "ok"}` |
+
+- One build runs at a time. Publishes that arrive during a build share the next build, and each of them gets that build's result.
+- The publisher keeps the state of its last 200 publishes in a file that survives restarts; a publish cut off by a restart is built
+  again, not reported as failed.
+- A build that takes longer than 10 minutes (`PUBLISHER_BUILD_TIMEOUT`) is killed and reported failed.
+
+**Publisher -> backend**, over FastCGI to `cms:9000` (`SCRIPT_FILENAME /var/www/public/index.php`), with no web server in between:
+
+- The build reads `GET /cms-api/v1/export` with `Authorization: Bearer <CMS_API_TOKEN>` (section 1) through the publisher's gateway, which
+  forwards only reads of `/cms-api/` and serves `/_cms/` (the media checks) from the backend's public media directory, mounted read-only.
+- The result of a publish: `POST /cms-api/v1/publishes/{id}/status` (section 2), `Authorization: Bearer <CMS_CALLBACK_TOKEN>`, body
+  `{"result": "SUCCESS" | "FAILURE", "release": "r…" | null, "contentHash": "sha256:…" | null, "message": "…"}`. `release` and
+  `contentHash` (of the export the build used) are set on success; on failure `message` holds the reason and the end of the build log
+  (at most 1500 characters of it). There is no `buildUrl`.
+- The build at the publisher's start (each code deploy): `POST /cms-api/v1/publishes` with the same token and the same body plus
+  `"trigger": "start"`; the backend records it as a finished publish and answers `201 {"publishId": …}`. A backend without the route
+  answers `404`, and the publisher only logs it.
+- Transport errors, `5xx` and `429` are retried: five attempts with pauses of 1, 4, 9 and 16 s, each attempt waiting at most 2 minutes for
+  an answer. Any other answer ends the report. A report that never arrives is recovered by **Refresh status**, which asks
+  `GET /publishes/{id}`.
+
+Release ids are `r<UTC yyyymmddHHMMSS>-<first 7 hex of the commit of the publisher image>`; the live one is in `/.well-known/release` of
+the site.
