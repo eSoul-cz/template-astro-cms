@@ -204,6 +204,7 @@ route except `/healthz`; a wrong or missing token answers `401`.
 | `POST /publishes` | `{"publishId": 42, "trigger": "manual" \| "auto", "pageIds": [1, 7]}`; `publishId` (an integer from 1 to 2147483647) is required, `trigger` and `pageIds` are optional and only logged | `202 {"publishId": 42, "state": "queued"}` once the publish is in the publisher's state file; posting a publish that is queued or running again changes nothing and answers its state; `409 {"message"}` for a finished publish (a new attempt is a new publish, so a late result of the earlier build can never overwrite it); `422 {"message"}` for an invalid body; `503 {"message"}` when the state cannot be saved |
 | `GET /publishes/{id}` | | `200 {"publishId": 42, "state": "queued" \| "running" \| "success" \| "failed", "release": "r20261207204500-abc1234" \| null, "message": "…" \| null}`; `404` when the publisher does not know the publish (the backend marks it failed) |
 | `POST /rollbacks` | `{"to": "r20261207204500-abc1234"}`, or no body (or no `to`) for the release that was live before the current one | `200 {"previous": "r…", "current": "r…"}` once the site serves `current`; `409 {"message"}` while a build runs or a publish waits to be built (it would replace the rollback at once); `422 {"message"}` for a release the site does not have (it keeps the last three) or an invalid body; `500 {"message"}` when the switch fails |
+| `GET /release` | | `200 {"current": "r20261207204500-abc1234" \| null}`: the release the site serves (`current` of the release layout), `null` before the first one. The backend asks it after a rollback whose answer was lost, since the site's `/.well-known/release` may be behind basic auth (staging) |
 | `GET /healthz` | | `200 {"status": "ok"}` |
 
 - One build runs at a time. Publishes that arrive during a build share the next build, and each of them gets that build's result.
@@ -217,7 +218,9 @@ route except `/healthz`; a wrong or missing token answers `401`.
   it does the same when a person rolled the site back on the server. A rollback without `to` twice in a row returns to where it started.
 - The backend's admin rolls back with `to` set (an administrator's **Roll back to this release** on a build of the history), records
   each attempt in its history and, after a successful one, pauses its automatic publishing of the site until an administrator resumes
-  it: an automatic publish would undo the rollback at once. A rollback by hand on the server is not known to the backend.
+  it: an automatic publish would undo the rollback at once. When the answer to `POST /rollbacks` is lost (a timeout, a dropped
+  connection), the backend reads `/.well-known/release` of the site to learn whether it switched. A rollback by hand on the server is
+  not known to the backend.
 
 **Publisher -> backend**, over FastCGI to `cms:9000` (`SCRIPT_FILENAME /var/www/public/index.php`), with no web server in between:
 
